@@ -2,7 +2,11 @@
 # Copyright (C) 2026 bet3rd
 # Approach ported from fakearchie/nfatool (MIT) — https://github.com/fakearchie/nfatool
 
-"""List and remove an account's CS2 Workshop subscriptions on steamcommunity.
+"""Remove an account's CS2 Workshop subscriptions on steamcommunity.
+
+Counts them from the first subscriptions page, then sends the site's own
+"Unsubscribe From All" request — one POST, however many items there are — and
+re-reads the page to confirm Steam lists none.
 
 Uses the web access token minted over the account's own CM session. Redirects
 are never followed: an expired/unaccepted session answers with a 3xx, and
@@ -11,6 +15,7 @@ following it could carry the cookie off-site.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import secrets
@@ -28,12 +33,14 @@ _LIST_QUERY = "?appid=730&browsefilter=mysubscriptions&numperpage=30&p={page}&l=
 # A profile with a custom URL redirects /profiles/<id>/... to /id/<name>/...;
 # that is the only redirect we follow.
 _VANITY_PATH_RE = re.compile(r"^/id/[^/]+/myworkshopfiles/?$")
-_UNSUB_URL = "https://steamcommunity.com/sharedfiles/unsubscribe"
+_UNSUB_ALL_URL = "https://steamcommunity.com/sharedfiles/unsubscribeall/"
+# What the subscriptions page's "Unsubscribe From All" button sends.
+_UNSUB_ALL_FILETYPE = 18
 _ID_RE = re.compile(r'filedetails/\?id=(\d+)"[^>]*><div class="workshopItemPreviewHolder')
 _TOTAL_RE = re.compile(r"of ([\d,]+) entries")
-_MAX_PAGES = 40
-_PAGE_DELAY = 0.4
-_UNSUB_DELAY = 0.15
+# Steam may take a moment to drop the items; the confirm re-read waits this
+# long once before trusting a non-zero count.
+_CONFIRM_RETRY_DELAY = 2.0
 
 
 class WorkshopSessionError(Exception):
@@ -54,11 +61,12 @@ def parse_subscription_page(html: str) -> tuple[list[str], int | None]:
 class WorkshopWebClient:
     def __init__(self, steamid: int, access_token: str, *, opener=None, sleep=time.sleep) -> None:
         self._steamid = steamid
+        self._sleep = sleep
         self._sessionid = secrets.token_hex(12)
+        self._list_path = _LIST_PATH.format(sid=steamid)  # /id/<name>/... once redirected
         login = urllib.parse.quote(f"{steamid}||{access_token}", safe="")
         self._cookie = f"steamLoginSecure={login}; sessionid={self._sessionid}"
         self._opener = opener or urllib.request.build_opener(_NoRedirect)
-        self._sleep = sleep
 
     def _open(self, req: urllib.request.Request):
         req.add_header("Cookie", self._cookie)
@@ -88,36 +96,56 @@ class WorkshopWebClient:
                 raise WorkshopSessionError("subscriptions page redirected") from exc
         return self._fetch_page(vanity, page)
 
-    def list_subscriptions(self) -> list[str]:
-        ids: list[str] = []
-        path = _LIST_PATH.format(sid=self._steamid)
-        for page in range(1, _MAX_PAGES + 1):
-            html, path = self._fetch_page(path, page)
-            page_ids, total = parse_subscription_page(html)
-            new = [i for i in page_ids if i not in ids]
-            ids.extend(new)
-            if not new or total is None or len(ids) >= total:
-                break
-            self._sleep(_PAGE_DELAY)
-        return ids
+    def subscription_count(self) -> int:
+        html, self._list_path = self._fetch_page(self._list_path, 1)
+        ids, total = parse_subscription_page(html)
+        return total if total is not None else len(ids)
 
-    def unsubscribe(self, file_id: str) -> bool:
-        body = urllib.parse.urlencode({"appid": _APP_ID, "id": file_id, "sessionid": self._sessionid}).encode()
-        req = urllib.request.Request(_UNSUB_URL, data=body, method="POST")
+    def unsubscribe_all(self) -> bool:
+        body = urllib.parse.urlencode({
+            "sessionid": self._sessionid,
+            "appid": _APP_ID,
+            "filetype": _UNSUB_ALL_FILETYPE,
+        }).encode()
+        req = urllib.request.Request(_UNSUB_ALL_URL, data=body, method="POST")
         try:
             with self._open(req) as resp:
-                return 200 <= resp.status < 300
-        except (urllib.error.URLError, OSError) as exc:
-            logger.debug("workshop: unsubscribe %s failed: %s", file_id, exc)
+                if not 200 <= resp.status < 300:
+                    return False
+                reply = json.loads(resp.read().decode("utf-8", "replace") or "null")
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            logger.debug("workshop: unsubscribe all failed: %s", type(exc).__name__)
             return False
+        return isinstance(reply, dict) and reply.get("success") == 1
 
     def clear_all(self) -> tuple[int, int]:
-        removed = failed = 0
-        for file_id in self.list_subscriptions():
-            if self.unsubscribe(file_id):
-                removed += 1
-            else:
-                failed += 1
-            self._sleep(_UNSUB_DELAY)
-        logger.debug("workshop: %d unsubscribed, %d failed for %s", removed, failed, self._steamid)
-        return removed, failed
+        """(removed, failed): one unsubscribe-all, counted from the first page
+        and confirmed by re-reading it."""
+        sid = str(self._steamid)[-6:]
+        count = self.subscription_count()
+        if count == 0:
+            logger.info("workshop: …%s — no subscriptions", sid)
+            return 0, 0
+        if not self.unsubscribe_all():
+            logger.warning("workshop: …%s — Steam refused to unsubscribe from %d", sid, count)
+            return 0, count
+        left = self._remaining()
+        if left:
+            self._sleep(_CONFIRM_RETRY_DELAY)
+            left = self._remaining()
+        if left is None:
+            logger.info("workshop: …%s — unsubscribed from %d (couldn't re-read to confirm)", sid, count)
+            return count, 0
+        if left:
+            logger.warning("workshop: …%s — unsubscribed from %d, but Steam still lists %d", sid, count, left)
+            return max(0, count - left), left
+        logger.info("workshop: …%s — unsubscribed from %d, confirmed: Steam now lists 0", sid, count)
+        return count, 0
+
+    def _remaining(self) -> int | None:
+        """Subscriptions Steam lists now, or None if the page couldn't be read."""
+        try:
+            return self.subscription_count()
+        except (urllib.error.URLError, OSError, WorkshopSessionError) as exc:
+            logger.debug("workshop: confirm re-read failed: %s", type(exc).__name__)
+            return None
