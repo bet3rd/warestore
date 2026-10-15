@@ -244,6 +244,54 @@ def test_read_source_without_token():
     assert src.loadout is None and "no saved token" in src.reason
 
 
+def _source_svc(clock):
+    return AccountCheckService(
+        token_for=lambda sid: "tok-" + sid, name_for=lambda sid: "src" if sid == SOURCE else sid,
+        source_steam_id=lambda: SOURCE, metadata=FakeMeta(), session_factory=FakeSession,
+        clock=clock, source_ttl=100.0,
+    )
+
+
+def _source_reads(service, n):
+    reads = 0
+    for _ in range(n):
+        FakeSession.last = None
+        service.read_source_loadout()
+        reads += FakeSession.last is not None
+    return reads
+
+
+def test_source_loadout_is_reused_within_the_ttl():
+    FakeSession.script = {}
+    now = [0.0]
+    service = _source_svc(lambda: now[0])
+    assert _source_reads(service, 3) == 1  # one sign-in to the source, not three
+    now[0] = 99.0
+    assert _source_reads(service, 1) == 0
+    now[0] = 100.0
+    assert _source_reads(service, 1) == 1
+
+
+def test_failed_source_read_is_not_reused():
+    FakeSession.script = {"enter": AccountInUseError("playing a game on this PC")}
+    service = _source_svc(lambda: 0.0)
+    assert _source_reads(service, 2) == 2
+    FakeSession.script = {}
+    assert service.read_source_loadout().loadout == LOADOUT
+
+
+def test_source_cache_is_dropped_when_the_source_changes():
+    FakeSession.script = {}
+    source = [SOURCE]
+    service = _source_svc(lambda: 0.0)
+    service._source_steam_id = lambda: source[0]
+    service.read_source_loadout()
+    source[0] = TARGET
+    FakeSession.last = None
+    assert service.read_source_loadout().steam_id == TARGET
+    assert FakeSession.last is not None
+
+
 def test_steps_from_settings():
     assert CheckSteps.from_settings({"account_check_workshop": False}) == CheckSteps(workshop=False)
 

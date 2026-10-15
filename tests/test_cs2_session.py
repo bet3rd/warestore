@@ -250,13 +250,11 @@ def test_gcpd_rank_returns_none_when_the_access_token_mint_fails(monkeypatch):
         assert s.gcpd_rank() is None
 
 
-# --- cooldown_seconds: the GC only answers 9110 unprompted, bundled with a --
-# --- fresh ClientWelcome after leaving and re-entering the game -------------
+# --- cooldown_seconds: the GC only sends 9110 unprompted, with a welcome ----
 
 
-def test_cooldown_already_received_during_enter_is_returned_without_cycling():
-    """9110 can arrive spontaneously during __enter__'s own hello — if it did,
-    cooldown_seconds() must use it immediately, no leave/re-enter cycle."""
+def test_cooldown_already_received_during_enter_is_returned():
+    """9110 can arrive spontaneously during __enter__'s own hello."""
     mm = gp.encode_account_profile(ACCT, cooldown_seconds=600)
     gc = FakeGC(gp.encode_welcome([]), mm_after_hello_send=1, mm_body=mm)
     s, client = _session(gc)
@@ -266,36 +264,17 @@ def test_cooldown_already_received_during_enter_is_returned_without_cycling():
         assert client.games == games_before  # no extra games_played calls
 
 
-def test_cooldown_answers_after_one_leave_and_reenter_cycle():
-    """The documented live sequence: games_played([]) -> sleep -> games_played
-    ([730]) -> ClientHello -> welcome + 9110 arrive together."""
+def test_cooldown_never_leaves_and_reenters_cs2_to_get_it():
+    """No 9110 yet means None right away (GCPD has the cooldown) — not a
+    leave/re-enter cycle that cost up to ~29s when the GC stayed quiet."""
     mm = gp.encode_account_profile(ACCT, cooldown_seconds=600)
     gc = FakeGC(gp.encode_welcome([]), mm_after_hello_send=2, mm_body=mm)
     s, client = _session(gc)
-    s.REPLY_TIMEOUT = 0.05
     with s:
-        assert s.cooldown_seconds() == 600
-        assert client.games[-2:] == [[], [gp.CS2_APP_ID]]
-
-
-def test_cooldown_returns_none_when_the_gc_never_answers_9110():
-    gc = FakeGC(gp.encode_welcome([]))  # never fires MSG_MM_HELLO_REPLY
-    s, client = _session(gc)
-    s.REPLY_TIMEOUT = 0.02
-    with s:
+        games_before = list(client.games)
         assert s.cooldown_seconds() is None
-        # tried the full two re-enter cycles before giving up
-        assert client.games.count([]) == 2
-
-
-def test_cooldown_reenter_cycle_still_detects_playing_elsewhere():
-    client = PlayingElsewhereClient()
-    gc = FakeGC(gp.encode_welcome([]))  # answers_hello=True, never sends 9110
-    s, _ = _session(gc, client=client)
-    s.REPLY_TIMEOUT = 0.05
-    with s:
-        with pytest.raises(AccountInUseError, match="playing on another device"):
-            s.cooldown_seconds()
+        assert client.games == games_before
+        assert [] not in client.games
 
 
 def test_past_deadline_raises_gc_unavailable_quickly():

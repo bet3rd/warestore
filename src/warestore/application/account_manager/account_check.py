@@ -29,6 +29,11 @@ logger = logging.getLogger(__name__)
 
 STEP_NAMES = ("stats", "workshop", "loadout")
 
+# How long a source loadout read is reused. Each read is a full sign-in to the
+# source account, and adding several accounts in a row would re-read the same
+# loadout every time.
+SOURCE_LOADOUT_TTL = 30 * 60
+
 
 def _short_id(steam_id: str) -> str:
     """Last 6 digits of the SteamID, for a log line that doesn't need the whole thing."""
@@ -152,6 +157,7 @@ class AccountCheckService:
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
         medal_icons: Callable[[list[int]], None] | None = None,
+        source_ttl: float = SOURCE_LOADOUT_TTL,
     ) -> None:
         self._token_for = token_for
         self._name_for = name_for
@@ -162,13 +168,28 @@ class AccountCheckService:
         self._wall_clock = wall_clock
         # Caches medal names/icons for the tooltip (network; we're off the Qt thread).
         self._medal_icons = medal_icons
+        self._source_ttl = source_ttl
+        self._source_cache: tuple[float, SourceLoadout] | None = None  # (read at, loadout)
 
     def read_source_loadout(self, deadline: float | None = None) -> SourceLoadout:
+        """The source account's loadout. A successful read is reused for
+        ``source_ttl`` seconds while the source stays the same."""
         sid = self._source_steam_id()
         if not sid:
             reason = "no CS2 config source set"
             logger.debug("account-check: source loadout skipped: %s", reason)
             return SourceLoadout(reason=reason)
+        if self._source_cache is not None:
+            read_at, cached = self._source_cache
+            if cached.steam_id == sid and self._clock() - read_at < self._source_ttl:
+                logger.debug("account-check: source loadout reused from %s", cached.name)
+                return cached
+        source = self._read_source_loadout(sid, deadline)
+        if source.loadout is not None:
+            self._source_cache = (self._clock(), source)
+        return source
+
+    def _read_source_loadout(self, sid: str, deadline: float | None) -> SourceLoadout:
         name = self._name_for(sid)
         token = self._token_for(sid)
         if not token:
@@ -289,7 +310,7 @@ class AccountCheckService:
                 # Must reach check()'s own handler (in_use=True, pending saved,
                 # no further steps) rather than being recorded as a plain
                 # failed step — the account turned out to be in use mid-check
-                # (e.g. the cooldown cycle's leave/re-enter detected it).
+                # (e.g. the loadout write's re-read hello detected it).
                 raise
             except Exception as exc:  # noqa: BLE001 - one step never stops the rest
                 outcome = StepOutcome("failed", type(exc).__name__)
@@ -299,9 +320,9 @@ class AccountCheckService:
 
     def _stats(self, session, result: CheckResult, name: str) -> StepOutcome:
         # A GcUnavailableError mid-call (a budget/deadline running out partway
-        # through profile()'s wait or cooldown_seconds()'s leave/re-enter cycle)
-        # is just that particular reply not arriving in time — it must not
-        # discard a reply that already did arrive, nor skip GCPD.
+        # through profile()'s wait) is just that particular reply not arriving
+        # in time — it must not discard a reply that already did arrive, nor
+        # skip GCPD.
         # AccountInUseError is NOT caught here: it must propagate (see
         # _run_steps) to check()'s own in-use handling.
         prime = session.prime()
