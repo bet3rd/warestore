@@ -8,7 +8,7 @@ from warestore.application.account_manager.account_check import (
     SourceLoadout,
 )
 from warestore.infrastructure.steam import cs2_gc_proto as gp
-from warestore.infrastructure.steam.cs2_cm_mint import TokenRejectedError
+from warestore.infrastructure.steam.cs2_cm_mint import CmLogonError, TokenRejectedError
 from warestore.infrastructure.steam.cs2_session import AccountInUseError, GcUnavailableError
 from warestore.infrastructure.steam.gcpd_parser import COOLDOWN_PERMANENT, Cs2Rank
 
@@ -343,6 +343,19 @@ def test_unexpected_error_marks_remaining_steps_failed_and_saves_nothing(svc):
     result = service.check(TARGET, CheckSteps(), _source())
     assert {o.status for o in result.outcomes.values()} == {"failed"}
     assert all(o.detail == "unexpected error" for o in result.outcomes.values())
+    assert meta.calls == []
+
+
+def test_cm_logon_failure_is_logged_with_its_reason(svc, caplog):
+    service, meta = svc
+    caplog.set_level(logging.WARNING, logger="warestore")
+    FakeSession.script = {"enter": CmLogonError("CM logon failed after 3 attempts (ServiceUnavailable)")}
+    result = service.check(TARGET, CheckSteps(), _source())
+    assert all(o.detail == "CS2 servers didn't answer" for o in result.outcomes.values())
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert warnings == [
+        f"account-check: CmLogonError for {TARGET}: CM logon failed after 3 attempts (ServiceUnavailable)"
+    ]
     assert meta.calls == []
 
 

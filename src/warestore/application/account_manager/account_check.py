@@ -274,7 +274,12 @@ class AccountCheckService:
             for name in STEP_NAMES:
                 result.outcomes.setdefault(name, StepOutcome("failed", "CS2 servers didn't answer"))
             return result
-        except (CmLogonError, OSError) as exc:
+        except CmLogonError as exc:
+            logger.warning("account-check: %s for %s: %s", type(exc).__name__, steam_id, exc)
+            for name in STEP_NAMES:
+                result.outcomes.setdefault(name, StepOutcome("failed", "CS2 servers didn't answer"))
+            return result
+        except OSError as exc:
             logger.warning("account-check: %s for %s", type(exc).__name__, steam_id)
             for name in STEP_NAMES:
                 result.outcomes.setdefault(name, StepOutcome("failed", "CS2 servers didn't answer"))

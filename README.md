@@ -93,7 +93,7 @@ Build the installer with `scripts\build.bat` (requires Inno Setup 6). See **[CON
 
 | Credit | For |
 | --- | --- |
-| Killa ([@KillaBoi](https://github.com/KillaBoi)) | Guidance with the CS2 Game Coordinator. |
+| Killa ([@KillaBoi](https://github.com/KillaBoi)) | Guidance with the CS2 Game Coordinator and the WebSocket CM logon fix ([#4](https://github.com/bet3rd/warestore/pull/4)). |
 | [nfatool](https://github.com/fakearchie/nfatool) by fakearchie | The approach behind the account check: copying CS2 loadouts, reading stats, and clearing Workshop subscriptions through the Game Coordinator. |
 | [CSGO-API](https://github.com/ByMykel/CSGO-API) by ByMykel | Names and images for the CS2 medals in the account tooltip. |
 | [DiceBear](https://www.dicebear.com/) | The demo avatars in the screenshot. |

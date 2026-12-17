@@ -3,10 +3,11 @@
 
 """In-process, non-destructive Steam CM logon + web access token mint.
 
-Given a refresh token, do a CM logon (WebSocket) and mint a web access token via
-``Authentication.GenerateAccessTokenForApp`` over that AUTHENTICATED session.
-The caller (``Cs2Session``) builds the ``steamLoginSecure`` cookie from the
-token. Pure Python via ValvePython/steam — no Node.
+Given a refresh token, do a CM logon (TLS WebSocket via ``GetCMListForConnect``)
+and mint a web access token via ``Authentication.GenerateAccessTokenForApp``
+over that AUTHENTICATED session. The caller (``Cs2Session``) builds the
+``steamLoginSecure`` cookie from the token. Pure Python via ValvePython/steam
+— no Node.
 
 SAFETY: renewal is never requested (ValvePython's bundled proto has no
 ``renewal_type`` field, so the CM defaults to None) — the refresh token is never
@@ -22,10 +23,13 @@ for the same reason.
 from __future__ import annotations
 
 import base64
+from contextlib import suppress
 import hashlib
 import json
 import logging
 import time
+
+from warestore.infrastructure.steam.cm_websocket import create_websocket_client
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +97,48 @@ def _machine_id(seed: str) -> bytes:
     )
 
 
+def _wait_logon_response(client, msg, timeout: float):
+    """Send ``ClientLogon`` and wait for ``ClientLogOnResponse``, waking early
+    if the CM drops the connection without replying."""
+    from steam.enums.emsg import EMsg
+
+    if not (
+        hasattr(client, "once")
+        and hasattr(client, "remove_listener")
+        and hasattr(client, "EVENT_DISCONNECTED")
+    ):
+        client.send(msg)
+        return client.wait_msg(EMsg.ClientLogOnResponse, timeout=timeout)
+
+    import gevent
+    from gevent.event import AsyncResult
+
+    done = AsyncResult()
+    grace_timer = None
+
+    def on_disconnect():
+        nonlocal grace_timer
+        # Wait one tick so a ClientLogOnResponse queued right before
+        # _handle_logon's synchronous disconnect resolves first.
+        grace_timer = gevent.spawn_later(0.05, lambda: done.ready() or done.set(None))
+
+    client.once(EMsg.ClientLogOnResponse, done)
+    client.once(client.EVENT_DISCONNECTED, on_disconnect)
+    try:
+        client.send(msg)
+        got = done.get(timeout=timeout)
+        return got[0] if isinstance(got, tuple) else got
+    except gevent.Timeout:
+        return None
+    finally:
+        if grace_timer is not None:
+            grace_timer.kill(block=False)
+        with suppress(KeyError):
+            client.remove_listener(EMsg.ClientLogOnResponse, done)
+        with suppress(KeyError):
+            client.remove_listener(client.EVENT_DISCONNECTED, on_disconnect)
+
+
 def _token_logon(client, refresh_token: str, steamid: int, timeout: float = 30):
     """Secure the channel, send a ClientLogon carrying the refresh token in
     access_token (field 108). Returns the ClientLogOnResponse or None."""
@@ -119,8 +165,7 @@ def _token_logon(client, refresh_token: str, steamid: int, timeout: float = 30):
         pass
     b.machine_id = _machine_id(str(steamid))
     b.access_token = refresh_token
-    client.send(msg)
-    return client.wait_msg(EMsg.ClientLogOnResponse, timeout=timeout)
+    return _wait_logon_response(client, msg, timeout=timeout)
 
 
 def open_cm_client(refresh_token: str, deadline: float | None = None):
@@ -133,7 +178,6 @@ def open_cm_client(refresh_token: str, deadline: float | None = None):
     Raises ``TokenRejectedError`` for a dead token, ``CmLogonError`` otherwise
     (including when ``deadline`` — a ``time.monotonic()`` value — has passed).
     """
-    from steam.client import SteamClient
     from steam.enums import EPersonaState, EResult
 
     token = _clean_token(refresh_token)
@@ -144,8 +188,9 @@ def open_cm_client(refresh_token: str, deadline: float | None = None):
     except Exception as exc:  # noqa: BLE001
         raise CmLogonError("could not decode steamid from token") from exc
 
-    client = SteamClient()
+    client = create_websocket_client()
     client.persona_state = EPersonaState.Offline
+    last_reason = "could not connect"
     for attempt in range(1, _CM_ATTEMPTS + 1):
         if deadline is not None and time.monotonic() >= deadline:
             raise CmLogonError("time limit")
@@ -153,7 +198,8 @@ def open_cm_client(refresh_token: str, deadline: float | None = None):
         # (steam/core/cm.py), which would hang this call when CM ports are
         # blocked or there's no network. connect() returns False on failure —
         # None only means "already connecting" — so that's what we check.
-        if not client.connected and not client.connect(retry=2):
+        if not client.connected and not client.connect(retry=4):
+            last_reason = "could not connect"
             logger.debug("cm-logon: attempt %d could not connect to a CM", attempt)
             continue
         timeout = 30.0
@@ -164,6 +210,7 @@ def open_cm_client(refresh_token: str, deadline: float | None = None):
             return client, steamid, token
         reason = (EResult(resp.body.eresult).name if resp is not None
                   and resp.body.eresult in EResult._value2member_map_ else "no response")
+        last_reason = reason
         logger.debug("cm-logon: attempt %d failed (%s)", attempt, reason)
         try:
             client.disconnect()
@@ -173,7 +220,7 @@ def open_cm_client(refresh_token: str, deadline: float | None = None):
             raise TokenRejectedError(reason)
         if reason == "RateLimitExceeded":
             raise RateLimitedError(reason)
-    raise CmLogonError(f"CM logon failed after {_CM_ATTEMPTS} attempts")
+    raise CmLogonError(f"CM logon failed after {_CM_ATTEMPTS} attempts ({last_reason})")
 
 
 def mint_access_token(client, token: str, steamid: int) -> str | None:

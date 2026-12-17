@@ -106,3 +106,20 @@ def test_rate_limit_stops_at_once_without_retrying(monkeypatch):
 
 def test_rate_limit_is_still_a_transient_cm_error():
     assert issubclass(mint.RateLimitedError, mint.CmLogonError)
+
+
+def test_transient_failure_names_the_last_reason(monkeypatch):
+    monkeypatch.setattr(
+        mint, "_token_logon",
+        lambda c, t, s, timeout=30: SimpleNamespace(body=SimpleNamespace(eresult=EResult.ServiceUnavailable)),
+    )
+    with pytest.raises(mint.CmLogonError) as info:
+        mint.open_cm_client(_token())
+    assert "ServiceUnavailable" in str(info.value)
+
+
+def test_connect_failure_names_the_reason():
+    FakeClient.connect_result = False
+    with pytest.raises(mint.CmLogonError) as info:
+        mint.open_cm_client(_token())
+    assert "could not connect" in str(info.value)
