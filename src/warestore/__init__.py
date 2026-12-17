@@ -3,4 +3,4 @@
 
 """WareStore — Steam account management."""
 
-__version__ = "3.5"
+__version__ = "3.6"
