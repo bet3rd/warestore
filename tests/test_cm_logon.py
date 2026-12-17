@@ -3,10 +3,10 @@ import json
 from types import SimpleNamespace
 
 import pytest
-import steam.client
 from steam.enums import EPersonaState, EResult
 
 from warestore.infrastructure.steam import cs2_cm_mint as mint
+from warestore.infrastructure.steam import cm_websocket
 
 SID = 76561198000000001
 
@@ -43,7 +43,7 @@ class FakeClient:
 def _fake_steam(monkeypatch):
     FakeClient.instances = []
     FakeClient.connect_result = True
-    monkeypatch.setattr(steam.client, "SteamClient", FakeClient)
+    monkeypatch.setattr(cm_websocket, "new_cm_client", FakeClient)
 
 
 def test_logon_is_offline_before_the_logon_message(monkeypatch):
@@ -106,3 +106,20 @@ def test_rate_limit_stops_at_once_without_retrying(monkeypatch):
 
 def test_rate_limit_is_still_a_transient_cm_error():
     assert issubclass(mint.RateLimitedError, mint.CmLogonError)
+
+
+def test_transient_failure_names_the_last_reason(monkeypatch):
+    monkeypatch.setattr(
+        mint, "_token_logon",
+        lambda c, t, s, timeout=30: SimpleNamespace(body=SimpleNamespace(eresult=EResult.ServiceUnavailable)),
+    )
+    with pytest.raises(mint.CmLogonError) as info:
+        mint.open_cm_client(_token())
+    assert str(info.value) == "CM logon failed after 3 attempts: ServiceUnavailable"
+
+
+def test_connect_failure_names_the_reason():
+    FakeClient.connect_result = False
+    with pytest.raises(mint.CmLogonError) as info:
+        mint.open_cm_client(_token())
+    assert "could not connect to a CM" in str(info.value)

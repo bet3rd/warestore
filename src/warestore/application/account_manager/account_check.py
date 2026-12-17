@@ -275,7 +275,10 @@ class AccountCheckService:
                 result.outcomes.setdefault(name, StepOutcome("failed", "CS2 servers didn't answer"))
             return result
         except (CmLogonError, OSError) as exc:
-            logger.warning("account-check: %s for %s", type(exc).__name__, steam_id)
+            # CmLogonError's text is an EResult name or fixed words — never token
+            # material — so unlike other exceptions it is logged in full.
+            reason = f": {exc}" if isinstance(exc, CmLogonError) else ""
+            logger.warning("account-check: %s for %s%s", type(exc).__name__, steam_id, reason)
             for name in STEP_NAMES:
                 result.outcomes.setdefault(name, StepOutcome("failed", "CS2 servers didn't answer"))
             return result

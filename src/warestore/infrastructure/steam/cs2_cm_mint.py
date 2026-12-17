@@ -3,10 +3,13 @@
 
 """In-process, non-destructive Steam CM logon + web access token mint.
 
-Given a refresh token, do a CM logon (WebSocket) and mint a web access token via
+Given a refresh token, do a CM logon and mint a web access token via
 ``Authentication.GenerateAccessTokenForApp`` over that AUTHENTICATED session.
 The caller (``Cs2Session``) builds the ``steamLoginSecure`` cookie from the
-token. Pure Python via ValvePython/steam — no Node.
+token. Pure Python via ValvePython/steam — no Node. The logon goes over the
+WebSocket transport in :mod:`warestore.infrastructure.steam.cm_websocket`:
+ValvePython's own client is TCP-only, and Steam stopped serving logons on TCP
+in December 2026.
 
 SAFETY: renewal is never requested (ValvePython's bundled proto has no
 ``renewal_type`` field, so the CM defaults to None) — the refresh token is never
@@ -133,8 +136,9 @@ def open_cm_client(refresh_token: str, deadline: float | None = None):
     Raises ``TokenRejectedError`` for a dead token, ``CmLogonError`` otherwise
     (including when ``deadline`` — a ``time.monotonic()`` value — has passed).
     """
-    from steam.client import SteamClient
     from steam.enums import EPersonaState, EResult
+
+    from warestore.infrastructure.steam.cm_websocket import new_cm_client
 
     token = _clean_token(refresh_token)
     if not token:
@@ -144,8 +148,9 @@ def open_cm_client(refresh_token: str, deadline: float | None = None):
     except Exception as exc:  # noqa: BLE001
         raise CmLogonError("could not decode steamid from token") from exc
 
-    client = SteamClient()
+    client = new_cm_client()
     client.persona_state = EPersonaState.Offline
+    last_reason = "could not connect to a CM"
     for attempt in range(1, _CM_ATTEMPTS + 1):
         if deadline is not None and time.monotonic() >= deadline:
             raise CmLogonError("time limit")
@@ -154,7 +159,8 @@ def open_cm_client(refresh_token: str, deadline: float | None = None):
         # blocked or there's no network. connect() returns False on failure —
         # None only means "already connecting" — so that's what we check.
         if not client.connected and not client.connect(retry=2):
-            logger.debug("cm-logon: attempt %d could not connect to a CM", attempt)
+            last_reason = "could not connect to a CM"
+            logger.debug("cm-logon: attempt %d %s", attempt, last_reason)
             continue
         timeout = 30.0
         if deadline is not None:
@@ -164,6 +170,7 @@ def open_cm_client(refresh_token: str, deadline: float | None = None):
             return client, steamid, token
         reason = (EResult(resp.body.eresult).name if resp is not None
                   and resp.body.eresult in EResult._value2member_map_ else "no response")
+        last_reason = reason
         logger.debug("cm-logon: attempt %d failed (%s)", attempt, reason)
         try:
             client.disconnect()
@@ -173,7 +180,9 @@ def open_cm_client(refresh_token: str, deadline: float | None = None):
             raise TokenRejectedError(reason)
         if reason == "RateLimitExceeded":
             raise RateLimitedError(reason)
-    raise CmLogonError(f"CM logon failed after {_CM_ATTEMPTS} attempts")
+    # The reason is an EResult name or fixed words — never token material — so
+    # callers may log the message in full (the account check does).
+    raise CmLogonError(f"CM logon failed after {_CM_ATTEMPTS} attempts: {last_reason}")
 
 
 def mint_access_token(client, token: str, steamid: int) -> str | None:
